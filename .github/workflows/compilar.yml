@@ -1,0 +1,31 @@
+name: compilar
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  ipa:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: instalar xcodegen
+        run: brew install xcodegen
+      - name: generar proyecto
+        run: xcodegen generate
+      - name: construir sin firma
+        run: |
+          xcodebuild -project Panel.xcodeproj -scheme Panel \
+            -sdk iphoneos -configuration Release \
+            -archivePath build/Panel.xcarchive archive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO
+      - name: armar ipa
+        run: |
+          mkdir -p build/Payload
+          cp -R build/Panel.xcarchive/Products/Applications/Panel.app build/Payload/
+          cd build && zip -qry Panel.ipa Payload && cd ..
+          cp build/Panel.ipa .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Panel.ipa
+          path: Panel.ipa
