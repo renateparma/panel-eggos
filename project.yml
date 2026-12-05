@@ -1,18 +1,19 @@
-name: Panel
+name: eggOS
 options:
   bundleIdPrefix: cl.eggclaw
   deploymentTarget:
     iOS: "12.0"
   createIntermediateGroups: true
 targets:
-  Panel:
+  eggOS:
     type: application
     platform: iOS
     sources:
       - path: Panel
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: cl.eggclaw.panel
+        PRODUCT_BUNDLE_IDENTIFIER: cl.eggclaw.eggos
+        PRODUCT_NAME: eggOS
         CODE_SIGN_IDENTITY: ""
         CODE_SIGNING_REQUIRED: "NO"
         CODE_SIGNING_ALLOWED: "NO"
@@ -26,7 +27,7 @@ targets:
 info:
   path: Panel/Info.plist
   properties:
-    CFBundleDisplayName: Panel
+    CFBundleDisplayName: eggOS
     CFBundleShortVersionString: "1.0.0"
     CFBundleVersion: "1"
     UILaunchStoryboardName: LaunchScreen
@@ -42,4 +43,4 @@ info:
       - UIInterfaceOrientationLandscapeLeft
       - UIInterfaceOrientationLandscapeRight
     NSAppTransportSecurity:
-      NSAllowsArbitraryLoads: false
+      NSAllowsArbitraryLoads: true

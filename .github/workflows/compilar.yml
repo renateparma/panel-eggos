@@ -15,17 +15,17 @@ jobs:
         run: xcodegen generate
       - name: construir sin firma
         run: |
-          xcodebuild -project Panel.xcodeproj -scheme Panel \
+          xcodebuild -project eggOS.xcodeproj -scheme eggOS \
             -sdk iphoneos -configuration Release \
-            -archivePath build/Panel.xcarchive archive \
+            -archivePath build/eggOS.xcarchive archive \
             CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO
       - name: armar ipa
         run: |
           mkdir -p build/Payload
-          cp -R build/Panel.xcarchive/Products/Applications/Panel.app build/Payload/
-          cd build && zip -qry Panel.ipa Payload && cd ..
-          cp build/Panel.ipa .
+          cp -R build/eggOS.xcarchive/Products/Applications/eggOS.app build/Payload/
+          cd build && zip -qry eggOS.ipa Payload && cd ..
+          cp build/eggOS.ipa .
       - uses: actions/upload-artifact@v4
         with:
-          name: Panel.ipa
-          path: Panel.ipa
+          name: eggOS.ipa
+          path: eggOS.ipa
