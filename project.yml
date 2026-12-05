@@ -44,3 +44,5 @@ info:
       - UIInterfaceOrientationLandscapeRight
     NSAppTransportSecurity:
       NSAllowsArbitraryLoads: true
+    NSMicrophoneUsageDescription: "Egos te escucha para ayudarte con la casa"
+    NSSpeechRecognitionUsageDescription: "Egos entiende tu voz con el dictado del sistema"

@@ -1,20 +1,23 @@
 #import "AppDelegate.h"
 #import <WebKit/WebKit.h>
+#import <AVFoundation/AVFoundation.h>
+#import <Speech/Speech.h>
 
-/** eggOS de la casa (Fable 04-dic-2026): Egos vive arriba en eggclaw.cl/panel/eggos.html.
- *  El nativo aporta: pantalla completa (kiosco), pantalla que no se duerme, y las MANOS:
- *  habla HTTP directo con el servidor del stick tveGG (192.168.100.173:8866) con ATS abierto. */
 static NSString * STICK_BASE = @"http://192.168.100.173:8866";
 
-@interface AppDelegate () <WKScriptMessageHandler>
+@interface AppDelegate () <WKScriptMessageHandler, SFSpeechRecognizerDelegate, SFSpeechRecognizerTaskDelegate>
 @property (strong, nonatomic) WKWebView *webView;
+@property (strong, nonatomic) SFSpeechRecognizer *voz;
+@property (strong, nonatomic) SFSpeechAudioBufferRecognitionRequest *peticion;
+@property (strong, nonatomic) AVAudioEngine *motor;
+@property (strong, nonatomic) SFSpeechRecognitionTask *tarea;
+@property (nonatomic) BOOL escuchando;
 @end
 
 @implementation AppDelegate
 
 - (BOOL)application:(UIApplication *)application
     didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
-    // Panel kiosco: la pantalla no se duerme mientras la app vive
     [UIApplication sharedApplication].idleTimerDisabled = YES;
 
     self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
@@ -43,25 +46,16 @@ static NSString * STICK_BASE = @"http://192.168.100.173:8866";
     self.window.rootViewController = vc;
     [self.window makeKeyAndVisible];
 
-    // Refresco del panel: recargar si queda detrás (> 10 min sin usarse no aplica; solo al volver del fondo)
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(volvioAlFrente)
                                              name:UIApplicationDidBecomeActiveNotification
                                                object:nil];
-
     return YES;
 }
 
-/** Mensajes de la página: {tipo:"tv", url:"/abrir?paquete=..."} → HTTP al stick. */
-- (void)userContentController:(WKUserContentController *)ucc
-      didReceiveScriptMessage:(WKScriptMessage *)mensaje {
-    if (![mensaje.name isEqualToString:@"Egos"]) return;
-    if (![mensaje.body isKindOfClass:[NSDictionary class]]) return;
-    NSDictionary *d = (NSDictionary *)mensaje.body;
-    NSString *tipo = [d objectForKey:@"tipo"] ?: @"";
-    NSString *ruta = [d objectForKey:@"url"] ?: @"";
-    if (![tipo isEqualToString:@"tv"] || ruta.length == 0) return;
+/* ---------- MANOS: TV por HTTP al stick ---------- */
 
+- (void)tvAccion:(NSString *)ruta {
     if (![ruta hasPrefix:@"/"]) return;
     NSMutableURLRequest *req = [[NSMutableURLRequest alloc]
         initWithURL:[NSURL URLWithString:[STICK_BASE stringByAppendingString:ruta]]
@@ -71,24 +65,94 @@ static NSString * STICK_BASE = @"http://192.168.100.173:8866";
         completionHandler:^(NSData *dato, NSURLResponse *resp, NSError *err) {
             NSString *cuerpo = dato ? [[NSString alloc] initWithData:dato encoding:NSUTF8StringEncoding] : @"";
             if (cuerpo.length > 200) cuerpo = [cuerpo substringToIndex:200];
-            NSDictionary *devolucion = err
-                ? @{@"ok": @NO, @"e": err.localizedDescription}
-                : @{@"ok": @YES, @"resp": cuerpo};
-            NSData *jd = [NSJSONSerialization dataWithJSONObject:devolucion options:0 error:nil];
+            NSDictionary *dev = err ? @{@"ok": @NO, @"e": err.localizedDescription}
+                                    : @{@"ok": @YES, @"resp": cuerpo};
+            NSData *jd = [NSJSONSerialization dataWithJSONObject:dev options:0 error:nil];
             NSString *json = jd ? [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] : @"{}";
             dispatch_async(dispatch_get_main_queue(), ^{
                 [self.webView evaluateJavaScript:[NSString stringWithFormat:@"if (window.Egos) window.Egos.regreso(%@);", json]
                                completionHandler:nil];
             });
-        }] resume];
+    }] resume];
+}
+
+/* ---------- OIDO: botón de hablar ---------- */
+
+- (void)arrancaEscucha {
+    if (self.escuchando) return;
+    self.escuchando = YES;
+
+    NSLocale *loc = [[NSLocale alloc] initWithLocaleIdentifier:@"es_CL"];
+    self.voz = [[SFSpeechRecognizer alloc] initWithLocale:loc];
+    if (!self.voz || !self.voz.available) {
+        NSLocale *loc2 = [[NSLocale alloc] initWithLocaleIdentifier:@"es_MX"];
+        self.voz = [[SFSpeechRecognizer alloc] initWithLocale:loc2];
+    }
+    self.motor = [[AVAudioEngine alloc] init];
+    AVAudioSession *ses = [AVAudioSession sharedInstance];
+    [ses requestRecordPermission:^(BOOL ok) {}];
+    NSError *eAudio = nil;
+    [ses setCategory:AVAudioSessionCategoryPlayAndRecord mode:AVAudioSessionModeMeasurement options:AVAudioSessionCategoryOptionDefaultToSpeaker error:&eAudio];
+    [ses setActive:YES error:nil];
+
+    AVAudioInputNode *entrada = self.motor.inputNode;
+    AVAudioFormat *formato = [entrada outputFormatForBus:0];
+    self.peticion = [[SFSpeechAudioBufferRecognitionRequest alloc] init];
+    self.peticion.shouldReportPartialResults = YES;
+
+    __weak typeof(self) yo = self;
+    self.tarea = [self.voz recognitionTaskWithRequest:self.peticion
+        resultHandler:^(SFSpeechRecognitionResult *resultado, NSError *err) {
+            if (err) { return; }
+            if (resultado && resultado.bestTranscription) {
+                NSString *txt = resultado.bestTranscription.formattedString ?: @"";
+                txt = [txt stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];
+                txt = [txt stringByReplacingOccurrencesOfString:@"\"" withString:@"\\'"];
+                txt = [txt stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [yo.webView evaluateJavaScript:
+                      [NSString stringWithFormat:@"if (window.Egos) window.Egos.parcial(\"%@\");", txt]
+                     completionHandler:nil];
+                });
+            }
+        }];
+    [entrada installTapOnBus:0 bufferSize:4096 format:formato block:^(AVAudioPCMBuffer *buf, AVAudioTime *cuando) {
+        [yo.peticion appendAudioPCMBuffer:buf];
+    }];
+    [self.motor prepare];
+    [self.motor startAndReturnError:nil];
+}
+
+- (void)paraEscucha {
+    if (!self.escuchando) return;
+    self.escuchando = NO;
+    [self.motor stop];
+    [self.motor.inputNode removeTapOnBus:0];
+    [self.peticion endAudio];
+    self.peticion = nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.webView evaluateJavaScript:@"if (window.Egos) window.Egos.escuchaTerminada();" completionHandler:nil];
+    });
+}
+
+- (void)userContentController:(WKUserContentController *)ucc
+      didReceiveScriptMessage:(WKScriptMessage *)mensaje {
+    if (![mensaje.name isEqualToString:@"Egos"]) return;
+    if (![mensaje.body isKindOfClass:[NSDictionary class]]) return;
+    NSDictionary *d = (NSDictionary *)mensaje.body;
+    NSString *tipo = [d objectForKey:@"tipo"] ?: @"";
+    NSString *ruta = [d objectForKey:@"url"] ?: @"";
+    if ([tipo isEqualToString:@"tv"] && ruta.length > 0) {
+        [self tvAccion:ruta];
+    } else if ([tipo isEqualToString:@"voz"]) {
+        [self arrancaEscucha];
+    } else if ([tipo isEqualToString:@"vozParar"]) {
+        [self paraEscucha];
+    }
 }
 
 - (void)volvioAlFrente {
     [self.webView reload];
-}
-
-- (void)applicationDidEnterBackground:(UIApplication *)application {
-    // nada: la app kiosca duerme en fondo normal
 }
 
 @end
