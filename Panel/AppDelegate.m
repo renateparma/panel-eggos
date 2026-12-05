@@ -5,7 +5,7 @@
 
 static NSString * STICK_BASE = @"http://192.168.100.173:8866";
 
-@interface AppDelegate () <WKScriptMessageHandler, SFSpeechRecognizerDelegate, SFSpeechRecognizerTaskDelegate, WKNavigationDelegate>
+@interface AppDelegate () <WKScriptMessageHandler, WKNavigationDelegate>
 @property (strong, nonatomic) WKWebView *webView;
 @property (strong, nonatomic) SFSpeechRecognizer *voz;
 @property (strong, nonatomic) SFSpeechAudioBufferRecognitionRequest *peticion;
@@ -112,17 +112,17 @@ static NSString * STICK_BASE = @"http://192.168.100.173:8866";
 - (void)arrancaEscucha {
     if (self.escuchando) return;
 
-    [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationState estado) {
-        if (estado != SFSpeechRecognizerAuthorizationStateAuthorized) {
+    [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus estado) {
+        if (estado != SFSpeechRecognizerAuthorizationStatusAuthorized) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                [self.avisa:@"voz: sistema no autorizó reconocimiento"];
+                [self avisa:@"voz: sistema no autorizó reconocimiento"];
             });
             return;
         }
         [[AVAudioSession sharedInstance] requestRecordPermission:^(BOOL okMic) {
             if (!okMic) {
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    [self.avisa:@"voz: no autorizaron el micrófono"];
+                    [self avisa:@"voz: no autorizaron el micrófono"];
                 });
                 return;
             }
