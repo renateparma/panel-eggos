@@ -5,7 +5,7 @@
 
 static NSString * STICK_BASE = @"http://192.168.100.173:8866";
 
-@interface AppDelegate () <WKScriptMessageHandler, SFSpeechRecognizerDelegate, SFSpeechRecognizerTaskDelegate>
+@interface AppDelegate () <WKScriptMessageHandler, SFSpeechRecognizerDelegate, SFSpeechRecognizerTaskDelegate, WKNavigationDelegate>
 @property (strong, nonatomic) WKWebView *webView;
 @property (strong, nonatomic) SFSpeechRecognizer *voz;
 @property (strong, nonatomic) SFSpeechAudioBufferRecognitionRequest *peticion;
@@ -15,6 +15,18 @@ static NSString * STICK_BASE = @"http://192.168.100.173:8866";
 @end
 
 @implementation AppDelegate
+
+- (void)avisa:(NSString *)texto {
+    NSMutableURLRequest *r = [[NSMutableURLRequest alloc]
+        initWithURL:[NSURL URLWithString:@"https://eggclaw.cl/panel-chat/"]];
+    r.HTTPMethod = @"POST";
+    [r setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    r.timeoutInterval = 6;
+    NSDictionary *d = @{@"t": @"[nativa]", @"r": texto ?: @"vacío"};
+    NSData *jd = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
+    r.HTTPBody = jd;
+    [[[NSURLSession sharedSession] dataTaskWithRequest:r completionHandler:nil] resume];
+}
 
 - (BOOL)application:(UIApplication *)application
     didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
@@ -31,6 +43,7 @@ static NSString * STICK_BASE = @"http://192.168.100.173:8866";
     self.webView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.webView.scrollView.scrollEnabled = NO;
     self.webView.scrollView.bounces = NO;
+    self.webView.navigationDelegate = self;
 
     NSURL *url = [NSURL URLWithString:@"https://eggclaw.cl/panel/eggos.html"];
     [self.webView loadRequest:[NSURLRequest requestWithURL:url
@@ -59,19 +72,37 @@ static NSString * STICK_BASE = @"http://192.168.100.173:8866";
     if (![ruta hasPrefix:@"/"]) return;
     NSMutableURLRequest *req = [[NSMutableURLRequest alloc]
         initWithURL:[NSURL URLWithString:[STICK_BASE stringByAppendingString:ruta]]
-        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:8.0];
+        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:20.0];
     req.HTTPMethod = @"GET";
+    BOOL pideImagen = [ruta containsString:@"/captura"];
     [[[NSURLSession sharedSession] dataTaskWithRequest:req
         completionHandler:^(NSData *dato, NSURLResponse *resp, NSError *err) {
-            NSString *cuerpo = dato ? [[NSString alloc] initWithData:dato encoding:NSUTF8StringEncoding] : @"";
-            if (cuerpo.length > 200) cuerpo = [cuerpo substringToIndex:200];
-            NSDictionary *dev = err ? @{@"ok": @NO, @"e": err.localizedDescription}
-                                    : @{@"ok": @YES, @"resp": cuerpo};
-            NSData *jd = [NSJSONSerialization dataWithJSONObject:dev options:0 error:nil];
-            NSString *json = jd ? [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] : @"{}";
             dispatch_async(dispatch_get_main_queue(), ^{
-                [self.webView evaluateJavaScript:[NSString stringWithFormat:@"if (window.Egos) window.Egos.regreso(%@);", json]
-                               completionHandler:nil];
+                if (err) {
+                    NSData *jd0 = [NSJSONSerialization dataWithJSONObject:@{@"ok": @NO, @"e": err.localizedDescription} options:0 error:nil];
+                    NSString *j0 = jd0 ? [[NSString alloc] initWithData:jd0 encoding:NSUTF8StringEncoding] : @"{}";
+                    [self.webView evaluateJavaScript:[NSString stringWithFormat:@"if (window.Egos) window.Egos.regreso(%@);", j0] completionHandler:nil];
+                    return;
+                }
+                if (pideImagen) {
+                    NSString *b64 = nil;
+                    if (dato.length > 0 && dato.length < 2000000) {
+                        b64 = [dato base64EncodedStringWithOptions:0];
+                    }
+                    if (b64 == nil) {
+                        [self.webView evaluateJavaScript:@"if (window.Egos) window.Egos.imagen(null);" completionHandler:nil];
+                        return;
+                    }
+                    NSString *js = [NSString stringWithFormat:@"if (window.Egos) window.Egos.imagen(\"%@\");", b64];
+                    [self.webView evaluateJavaScript:js completionHandler:nil];
+                    return;
+                }
+                NSString *cuerpo = dato ? [[NSString alloc] initWithData:dato encoding:NSUTF8StringEncoding] : @"";
+                if (cuerpo.length > 200) cuerpo = [cuerpo substringToIndex:200];
+                NSDictionary *dev = @{@"ok": @YES, @"resp": cuerpo};
+                NSData *jd = [NSJSONSerialization dataWithJSONObject:dev options:0 error:nil];
+                NSString *json = jd ? [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] : @"{}";
+                [self.webView evaluateJavaScript:[NSString stringWithFormat:@"if (window.Egos) window.Egos.regreso(%@);", json] completionHandler:nil];
             });
     }] resume];
 }
@@ -79,6 +110,30 @@ static NSString * STICK_BASE = @"http://192.168.100.173:8866";
 /* ---------- OIDO: botón de hablar ---------- */
 
 - (void)arrancaEscucha {
+    if (self.escuchando) return;
+
+    [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationState estado) {
+        if (estado != SFSpeechRecognizerAuthorizationStateAuthorized) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self.avisa:@"voz: sistema no autorizó reconocimiento"];
+            });
+            return;
+        }
+        [[AVAudioSession sharedInstance] requestRecordPermission:^(BOOL okMic) {
+            if (!okMic) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self.avisa:@"voz: no autorizaron el micrófono"];
+                });
+                return;
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self escuchaDeVerdad];
+            });
+        }];
+    }];
+}
+
+- (void)escuchaDeVerdad {
     if (self.escuchando) return;
     self.escuchando = YES;
 
@@ -90,7 +145,6 @@ static NSString * STICK_BASE = @"http://192.168.100.173:8866";
     }
     self.motor = [[AVAudioEngine alloc] init];
     AVAudioSession *ses = [AVAudioSession sharedInstance];
-    [ses requestRecordPermission:^(BOOL ok) {}];
     NSError *eAudio = nil;
     [ses setCategory:AVAudioSessionCategoryPlayAndRecord mode:AVAudioSessionModeMeasurement options:AVAudioSessionCategoryOptionDefaultToSpeaker error:&eAudio];
     [ses setActive:YES error:nil];
@@ -153,6 +207,18 @@ static NSString * STICK_BASE = @"http://192.168.100.173:8866";
 
 - (void)volvioAlFrente {
     [self.webView reload];
+}
+
+- (void)webView:(WKWebView *)wv didFinishNavigation:(WKNavigation *)nav {
+    [self avisa:@"cargó la página"];
+}
+
+- (void)webView:(WKWebView *)wv didFailNavigation:(WKNavigation *)nav withError:(NSError *)error {
+    [self avisa:[@"fallo navegación: " stringByAppendingString:error.localizedDescription]];
+}
+
+- (void)webView:(WKWebView *)wv didFailProvisionalNavigation:(WKNavigation *)nav withError:(NSError *)error {
+    [self avisa:[@"fallo cargando URL: " stringByAppendingString:error.localizedDescription]];
 }
 
 @end
