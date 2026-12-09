@@ -11,6 +11,8 @@ static const NSTimeInterval STICK_PING_ESPERA = 1.5;
 static const NSTimeInterval STICK_BUSQUEDA_ESPERA = 1.0;
 static const NSTimeInterval STICK_BUSQUEDA_REPOSO = 30.0;
 static const NSInteger STICK_BUSQUEDA_PARALELO = 32;
+/* Al volver al primer plano solo se recarga la web si falló, quedó en blanco o es muy vieja. */
+static const NSTimeInterval WEB_EDAD_MAXIMA = 6 * 60 * 60;
 
 typedef void (^StickListo)(NSString *base);
 
@@ -53,6 +55,8 @@ static void pingStick(NSURLSession *ses, NSString *base, NSTimeInterval espera, 
 @property (nonatomic) BOOL resolviendoStick;
 @property (strong, nonatomic) NSDate *busquedaFallidaEn;
 @property (strong, nonatomic) NSMutableArray *esperandoStick;
+@property (strong, nonatomic) NSDate *ultimaCargaBuena;
+@property (nonatomic) BOOL cargaFallida;
 @end
 
 @implementation AppDelegate
@@ -87,10 +91,7 @@ static void pingStick(NSURLSession *ses, NSString *base, NSTimeInterval espera, 
     self.webView.scrollView.bounces = NO;
     self.webView.navigationDelegate = self;
 
-    NSURL *url = [NSURL URLWithString:@"https://eggclaw.cl/panel/eggos.html"];
-    [self.webView loadRequest:[NSURLRequest requestWithURL:url
-                                               cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                           timeoutInterval:30.0]];
+    [self cargaPagina];
 
     UIViewController *vc = [[UIViewController alloc] init];
     vc.view.backgroundColor = [UIColor whiteColor];
@@ -416,20 +417,52 @@ static void pingStick(NSURLSession *ses, NSString *base, NSTimeInterval espera, 
     }
 }
 
+- (void)cargaPagina {
+    NSURL *url = [NSURL URLWithString:@"https://eggclaw.cl/panel/eggos.html"];
+    [self.webView loadRequest:[NSURLRequest requestWithURL:url
+                                               cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                           timeoutInterval:30.0]];
+}
+
+/* Al volver al primer plano NO se recarga si la página está cargada y sana
+   (recargar borra el chat en curso). Solo si la carga falló, quedó en blanco o es vieja. */
 - (void)volvioAlFrente {
-    [self.webView reload];
+    if (self.webView.loading) return;
+    BOOL recargar = NO;
+    if (self.cargaFallida || self.ultimaCargaBuena == nil) {
+        recargar = YES;
+    } else if (self.webView.URL == nil || self.webView.title.length == 0) {
+        recargar = YES;
+    } else if ([[NSDate date] timeIntervalSinceDate:self.ultimaCargaBuena] > WEB_EDAD_MAXIMA) {
+        recargar = YES;
+    }
+    if (recargar) {
+        [self avisa:@"vuelve al frente: recargo la web"];
+        [self cargaPagina];
+    }
 }
 
 - (void)webView:(WKWebView *)wv didFinishNavigation:(WKNavigation *)nav {
+    self.cargaFallida = NO;
+    self.ultimaCargaBuena = [NSDate date];
     [self avisa:@"cargó la página"];
 }
 
 - (void)webView:(WKWebView *)wv didFailNavigation:(WKNavigation *)nav withError:(NSError *)error {
+    if (error.code != NSURLErrorCancelled) { self.cargaFallida = YES; }
     [self avisa:[@"fallo navegación: " stringByAppendingString:error.localizedDescription]];
 }
 
 - (void)webView:(WKWebView *)wv didFailProvisionalNavigation:(WKNavigation *)nav withError:(NSError *)error {
+    if (error.code != NSURLErrorCancelled) { self.cargaFallida = YES; }
     [self avisa:[@"fallo cargando URL: " stringByAppendingString:error.localizedDescription]];
+}
+
+/* iOS mata el proceso de la web con poca memoria: queda en blanco. */
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)wv {
+    self.cargaFallida = YES;
+    [self avisa:@"la web se quedó en blanco: recargo"];
+    [self cargaPagina];
 }
 
 @end
