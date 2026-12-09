@@ -130,8 +130,14 @@ static void pingStick(NSURLSession *ses, NSString *base, NSTimeInterval espera, 
     [self.webView evaluateJavaScript:[NSString stringWithFormat:@"if (window.Egos) window.Egos.regreso(%@);", j0] completionHandler:nil];
 }
 
+/* Arma la URL de la orden. Si ya viene bien codificada se usa tal cual (no se codifica dos veces);
+   si URLWithString: la rechaza (espacios, tildes...) se codifica y se reintenta. nil = inválida. */
 - (NSURL *)urlParaRuta:(NSString *)ruta base:(NSString *)base {
-    return [NSURL URLWithString:[base stringByAppendingString:ruta]];
+    NSURL *u = [NSURL URLWithString:[base stringByAppendingString:ruta]];
+    if (u) return u;
+    NSString *cod = [ruta stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
+    if (cod.length == 0) return nil;
+    return [NSURL URLWithString:[base stringByAppendingString:cod]];
 }
 
 /* Errores en que la orden no llegó (o no se sabe si llegó) por culpa de la conexión. */
