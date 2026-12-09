@@ -3,7 +3,44 @@
 #import <AVFoundation/AVFoundation.h>
 #import <Speech/Speech.h>
 
-static NSString * STICK_BASE = @"http://192.168.100.173:8866";
+/* La dirección del stick se guarda en NSUserDefaults y se re-descubre si cambia. */
+static NSString * const CLAVE_STICK = @"egos.stickBase";
+static NSString * const STICK_INICIAL = @"http://192.168.100.174:8866";
+static NSString * const STICK_PREFIJO_RED = @"192.168.100.";
+static const NSTimeInterval STICK_PING_ESPERA = 1.5;
+static const NSTimeInterval STICK_BUSQUEDA_ESPERA = 1.0;
+static const NSTimeInterval STICK_BUSQUEDA_REPOSO = 30.0;
+static const NSInteger STICK_BUSQUEDA_PARALELO = 32;
+
+typedef void (^StickListo)(NSString *base);
+
+/* GET <base>/ping: la respuesta correcta contiene "app":"tveGG".
+   ses == nil: crea una sesión efímera propia. fin() corre en una cola de fondo. */
+static void pingStick(NSURLSession *ses, NSString *base, NSTimeInterval espera, void (^fin)(BOOL ok)) {
+    NSURL *u = [NSURL URLWithString:[base stringByAppendingString:@"/ping"]];
+    if (!u) { fin(NO); return; }
+    BOOL propia = (ses == nil);
+    if (propia) {
+        NSURLSessionConfiguration *c = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        c.timeoutIntervalForRequest = espera;
+        c.timeoutIntervalForResource = espera + 0.5;
+        ses = [NSURLSession sessionWithConfiguration:c];
+    }
+    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:u
+                                                     cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                 timeoutInterval:espera];
+    r.HTTPMethod = @"GET";
+    [[ses dataTaskWithRequest:r completionHandler:^(NSData *dato, NSURLResponse *resp, NSError *err) {
+        BOOL ok = NO;
+        if (!err && dato.length > 0 && dato.length < 4096) {
+            NSString *c = [[NSString alloc] initWithData:dato encoding:NSUTF8StringEncoding];
+            c = [c stringByReplacingOccurrencesOfString:@" " withString:@""];
+            ok = (c != nil && [c containsString:@"\"app\":\"tveGG\""]);
+        }
+        fin(ok);
+    }] resume];
+    if (propia) { [ses finishTasksAndInvalidate]; }
+}
 
 @interface AppDelegate () <WKScriptMessageHandler, WKNavigationDelegate>
 @property (strong, nonatomic) WKWebView *webView;
@@ -12,6 +49,10 @@ static NSString * STICK_BASE = @"http://192.168.100.173:8866";
 @property (strong, nonatomic) AVAudioEngine *motor;
 @property (strong, nonatomic) SFSpeechRecognitionTask *tarea;
 @property (nonatomic) BOOL escuchando;
+@property (nonatomic) BOOL stickVerificado;
+@property (nonatomic) BOOL resolviendoStick;
+@property (strong, nonatomic) NSDate *busquedaFallidaEn;
+@property (strong, nonatomic) NSMutableArray *esperandoStick;
 @end
 
 @implementation AppDelegate
@@ -31,6 +72,7 @@ static NSString * STICK_BASE = @"http://192.168.100.173:8866";
 - (BOOL)application:(UIApplication *)application
     didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
     [UIApplication sharedApplication].idleTimerDisabled = YES;
+    [[NSUserDefaults standardUserDefaults] registerDefaults:@{CLAVE_STICK: STICK_INICIAL}];
 
     self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
 
@@ -68,20 +110,189 @@ static NSString * STICK_BASE = @"http://192.168.100.173:8866";
 
 /* ---------- MANOS: TV por HTTP al stick ---------- */
 
+- (NSString *)stickBase {
+    NSString *g = [[NSUserDefaults standardUserDefaults] stringForKey:CLAVE_STICK];
+    return (g.length > 0) ? g : STICK_INICIAL;
+}
+
+- (void)guardaStickBase:(NSString *)base {
+    [[NSUserDefaults standardUserDefaults] setObject:base forKey:CLAVE_STICK];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+}
+
+/* Mismo formato de error que ya usaba la orden: Egos.regreso({ok:false, e:"..."}). Hilo principal. */
+- (void)respondeError:(NSString *)texto {
+    NSData *jd0 = [NSJSONSerialization dataWithJSONObject:@{@"ok": @NO, @"e": texto ?: @"error"} options:0 error:nil];
+    NSString *j0 = jd0 ? [[NSString alloc] initWithData:jd0 encoding:NSUTF8StringEncoding] : @"{}";
+    [self.webView evaluateJavaScript:[NSString stringWithFormat:@"if (window.Egos) window.Egos.regreso(%@);", j0] completionHandler:nil];
+}
+
+- (NSURL *)urlParaRuta:(NSString *)ruta base:(NSString *)base {
+    return [NSURL URLWithString:[base stringByAppendingString:ruta]];
+}
+
+/* Errores en que la orden no llegó (o no se sabe si llegó) por culpa de la conexión. */
+- (BOOL)esFalloDeConexion:(NSError *)err {
+    if (![err.domain isEqualToString:NSURLErrorDomain]) return NO;
+    switch (err.code) {
+        case NSURLErrorCannotConnectToHost:
+        case NSURLErrorCannotFindHost:
+        case NSURLErrorDNSLookupFailed:
+        case NSURLErrorNotConnectedToInternet:
+        case NSURLErrorTimedOut:
+        case NSURLErrorNetworkConnectionLost:
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+/* Errores en que la orden seguro NO llegó al stick (seguro reintentar aunque la dirección no cambie). */
+- (BOOL)noLlegoAlStick:(NSError *)err {
+    if (![err.domain isEqualToString:NSURLErrorDomain]) return NO;
+    switch (err.code) {
+        case NSURLErrorCannotConnectToHost:
+        case NSURLErrorCannotFindHost:
+        case NSURLErrorDNSLookupFailed:
+        case NSURLErrorNotConnectedToInternet:
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+/* Entrega la dirección vigente del stick (verificada con /ping) o nil si no hay stick.
+   Hilo principal. Si ya hay una comprobación o búsqueda en curso, se suma a la espera. */
+- (void)conStick:(StickListo)listo {
+    if (self.stickVerificado) { listo([self stickBase]); return; }
+    if (!self.esperandoStick) { self.esperandoStick = [[NSMutableArray alloc] init]; }
+    [self.esperandoStick addObject:[listo copy]];
+    if (self.resolviendoStick) return;
+    self.resolviendoStick = YES;
+
+    NSString *actual = [self stickBase];
+    pingStick(nil, actual, STICK_PING_ESPERA, ^(BOOL ok) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (ok) {
+                [self terminaResolucionStick:actual];
+            } else {
+                [self buscaStick:^(NSString *nueva) {
+                    [self terminaResolucionStick:nueva];
+                }];
+            }
+        });
+    });
+}
+
+- (void)terminaResolucionStick:(NSString *)base {
+    if (base) { self.stickVerificado = YES; }
+    self.resolviendoStick = NO;
+    NSArray *lista = [self.esperandoStick copy];
+    [self.esperandoStick removeAllObjects];
+    for (StickListo b in lista) { b(base); }
+}
+
+/* Recorre 192.168.100.2 a .254 pidiendo /ping, con tope de conexiones simultáneas.
+   La primera que contesta "app":"tveGG" queda guardada. fin() corre en el hilo principal.
+   Si no encuentra nada, no vuelve a buscar hasta pasados 30 s. */
+- (void)buscaStick:(StickListo)fin {
+    if (self.busquedaFallidaEn &&
+        [[NSDate date] timeIntervalSinceDate:self.busquedaFallidaEn] < STICK_BUSQUEDA_REPOSO) {
+        fin(nil);
+        return;
+    }
+    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    cfg.timeoutIntervalForRequest = STICK_BUSQUEDA_ESPERA;
+    cfg.timeoutIntervalForResource = STICK_BUSQUEDA_ESPERA + 0.5;
+    cfg.HTTPMaximumConnectionsPerHost = 2;
+    NSURLSession *ses = [NSURLSession sessionWithConfiguration:cfg];
+
+    NSObject *candado = [[NSObject alloc] init];
+    __block NSString *hallada = nil;
+    BOOL (^yaHay)(void) = ^BOOL {
+        BOOL h = NO;
+        @synchronized (candado) { h = (hallada != nil); }
+        return h;
+    };
+    dispatch_group_t grupo = dispatch_group_create();
+    dispatch_semaphore_t cupo = dispatch_semaphore_create(STICK_BUSQUEDA_PARALELO);
+
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        for (int i = 2; i <= 254; i++) {
+            if (yaHay()) break;
+            dispatch_semaphore_wait(cupo, DISPATCH_TIME_FOREVER);
+            if (yaHay()) { dispatch_semaphore_signal(cupo); break; }
+            NSString *base = [NSString stringWithFormat:@"http://%@%d:8866", STICK_PREFIJO_RED, i];
+            dispatch_group_enter(grupo);
+            pingStick(ses, base, STICK_BUSQUEDA_ESPERA, ^(BOOL ok) {
+                if (ok) {
+                    BOOL primera = NO;
+                    @synchronized (candado) {
+                        if (hallada == nil) { hallada = base; primera = YES; }
+                    }
+                    if (primera) {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            [self guardaStickBase:base];
+                            self.busquedaFallidaEn = nil;
+                            fin(base);
+                        });
+                    }
+                }
+                dispatch_semaphore_signal(cupo);
+                dispatch_group_leave(grupo);
+            });
+        }
+        [ses finishTasksAndInvalidate];
+        dispatch_group_notify(grupo, dispatch_get_main_queue(), ^{
+            if (!yaHay()) {
+                self.busquedaFallidaEn = [NSDate date];
+                fin(nil);
+            }
+        });
+    });
+}
+
 - (void)tvAccion:(NSString *)ruta {
     if (![ruta hasPrefix:@"/"]) return;
+    if ([self urlParaRuta:ruta base:[self stickBase]] == nil) {
+        [self respondeError:@"orden con dirección inválida"];
+        return;
+    }
+    BOOL pideImagen = [ruta containsString:@"/captura"];
+    [self conStick:^(NSString *base) {
+        if (!base) { [self respondeError:@"no encuentro la tele"]; return; }
+        [self lanzaOrden:ruta base:base pideImagen:pideImagen puedeReintentar:YES];
+    }];
+}
+
+- (void)lanzaOrden:(NSString *)ruta base:(NSString *)base pideImagen:(BOOL)pideImagen puedeReintentar:(BOOL)puedeReintentar {
+    NSURL *url = [self urlParaRuta:ruta base:base];
+    if (!url) {
+        [self respondeError:@"orden con dirección inválida"];
+        return;
+    }
     NSMutableURLRequest *req = [[NSMutableURLRequest alloc]
-        initWithURL:[NSURL URLWithString:[STICK_BASE stringByAppendingString:ruta]]
+        initWithURL:url
         cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:20.0];
     req.HTTPMethod = @"GET";
-    BOOL pideImagen = [ruta containsString:@"/captura"];
     [[[NSURLSession sharedSession] dataTaskWithRequest:req
         completionHandler:^(NSData *dato, NSURLResponse *resp, NSError *err) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (err) {
-                    NSData *jd0 = [NSJSONSerialization dataWithJSONObject:@{@"ok": @NO, @"e": err.localizedDescription} options:0 error:nil];
-                    NSString *j0 = jd0 ? [[NSString alloc] initWithData:jd0 encoding:NSUTF8StringEncoding] : @"{}";
-                    [self.webView evaluateJavaScript:[NSString stringWithFormat:@"if (window.Egos) window.Egos.regreso(%@);", j0] completionHandler:nil];
+                    if (puedeReintentar && [self esFalloDeConexion:err]) {
+                        /* la dirección pudo haber cambiado: comprobar/buscar y reintentar UNA vez */
+                        self.stickVerificado = NO;
+                        [self conStick:^(NSString *nueva) {
+                            if (!nueva) { [self respondeError:@"no encuentro la tele"]; return; }
+                            if (![nueva isEqualToString:base] || [self noLlegoAlStick:err]) {
+                                [self lanzaOrden:ruta base:nueva pideImagen:pideImagen puedeReintentar:NO];
+                            } else {
+                                [self respondeError:err.localizedDescription];
+                            }
+                        }];
+                        return;
+                    }
+                    [self respondeError:err.localizedDescription];
                     return;
                 }
                 if (pideImagen) {
