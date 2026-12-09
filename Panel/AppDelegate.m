@@ -57,6 +57,8 @@ static void pingStick(NSURLSession *ses, NSString *base, NSTimeInterval espera, 
 @property (strong, nonatomic) NSMutableArray *esperandoStick;
 @property (strong, nonatomic) NSDate *ultimaCargaBuena;
 @property (nonatomic) BOOL cargaFallida;
+@property (nonatomic) NSInteger genEscucha;
+@property (nonatomic) BOOL tapPuesto;
 @end
 
 @implementation AppDelegate
@@ -328,6 +330,7 @@ static void pingStick(NSURLSession *ses, NSString *base, NSTimeInterval espera, 
         if (estado != SFSpeechRecognizerAuthorizationStatusAuthorized) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 [self avisa:@"voz: sistema no autorizó reconocimiento"];
+                [self avisaPaginaFinEscucha];
             });
             return;
         }
@@ -335,6 +338,7 @@ static void pingStick(NSURLSession *ses, NSString *base, NSTimeInterval espera, 
             if (!okMic) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     [self avisa:@"voz: no autorizaron el micrófono"];
+                    [self avisaPaginaFinEscucha];
                 });
                 return;
             }
@@ -348,12 +352,19 @@ static void pingStick(NSURLSession *ses, NSString *base, NSTimeInterval espera, 
 - (void)escuchaDeVerdad {
     if (self.escuchando) return;
     self.escuchando = YES;
+    self.genEscucha += 1;
+    NSInteger gen = self.genEscucha;
 
     NSLocale *loc = [[NSLocale alloc] initWithLocaleIdentifier:@"es_CL"];
     self.voz = [[SFSpeechRecognizer alloc] initWithLocale:loc];
     if (!self.voz || !self.voz.available) {
         NSLocale *loc2 = [[NSLocale alloc] initWithLocaleIdentifier:@"es_MX"];
         self.voz = [[SFSpeechRecognizer alloc] initWithLocale:loc2];
+    }
+    if (!self.voz) {
+        [self avisa:@"voz: reconocimiento no disponible"];
+        [self cierraEscucha:YES];
+        return;
     }
     self.motor = [[AVAudioEngine alloc] init];
     AVAudioSession *ses = [AVAudioSession sharedInstance];
@@ -369,8 +380,7 @@ static void pingStick(NSURLSession *ses, NSString *base, NSTimeInterval espera, 
     __weak typeof(self) yo = self;
     self.tarea = [self.voz recognitionTaskWithRequest:self.peticion
         resultHandler:^(SFSpeechRecognitionResult *resultado, NSError *err) {
-            if (err) { return; }
-            if (resultado && resultado.bestTranscription) {
+            if (!err && resultado && resultado.bestTranscription) {
                 NSString *txt = resultado.bestTranscription.formattedString ?: @"";
                 txt = [txt stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];
                 txt = [txt stringByReplacingOccurrencesOfString:@"\"" withString:@"\\'"];
@@ -381,24 +391,61 @@ static void pingStick(NSURLSession *ses, NSString *base, NSTimeInterval espera, 
                      completionHandler:nil];
                 });
             }
+            /* error, cancelación o resultado final: la escucha terminó sola, hay que limpiar y avisar */
+            if (err || (resultado && resultado.isFinal)) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [yo terminoReconocimiento:gen];
+                });
+            }
         }];
     [entrada installTapOnBus:0 bufferSize:4096 format:formato block:^(AVAudioPCMBuffer *buf, AVAudioTime *cuando) {
         [yo.peticion appendAudioPCMBuffer:buf];
     }];
+    self.tapPuesto = YES;
     [self.motor prepare];
-    [self.motor startAndReturnError:nil];
+    NSError *eMotor = nil;
+    if (![self.motor startAndReturnError:&eMotor]) {
+        [self avisa:[@"voz: no arrancó el micrófono: " stringByAppendingString:(eMotor.localizedDescription ?: @"?")]];
+        [self cierraEscucha:YES];
+    }
+}
+
+/* Deja el estado limpio (motor detenido, tap removido, escuchando = NO) y avisa a la página
+   para que el botón vuelva a su estado. Hilo principal. tareaTerminada = el reconocimiento ya
+   acabó (error/fin): se cancela y suelta la tarea; si no, se deja que entregue el texto final. */
+- (void)cierraEscucha:(BOOL)tareaTerminada {
+    self.escuchando = NO;
+    [self.motor stop];
+    if (self.tapPuesto) {
+        [self.motor.inputNode removeTapOnBus:0];
+        self.tapPuesto = NO;
+    }
+    if (self.peticion) {
+        [self.peticion endAudio];
+        self.peticion = nil;
+    }
+    if (tareaTerminada && self.tarea) {
+        [self.tarea cancel];
+        self.tarea = nil;
+    }
+    [self avisaPaginaFinEscucha];
+}
+
+/* Mismo aviso del camino normal: la página devuelve el botón de hablar a su estado. */
+- (void)avisaPaginaFinEscucha {
+    [self.webView evaluateJavaScript:@"if (window.Egos) { window.__hablando = false; window.Egos.escuchaTerminada(); }" completionHandler:nil];
+}
+
+/* El reconocimiento terminó por su cuenta. Se ignora si es de una sesión vieja o si la persona
+   ya apretó parar (en ese caso paraEscucha ya limpió y avisó). */
+- (void)terminoReconocimiento:(NSInteger)gen {
+    if (gen != self.genEscucha || !self.escuchando) return;
+    [self cierraEscucha:YES];
 }
 
 - (void)paraEscucha {
     if (!self.escuchando) return;
-    self.escuchando = NO;
-    [self.motor stop];
-    [self.motor.inputNode removeTapOnBus:0];
-    [self.peticion endAudio];
-    self.peticion = nil;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self.webView evaluateJavaScript:@"if (window.Egos) window.Egos.escuchaTerminada();" completionHandler:nil];
-    });
+    [self cierraEscucha:NO];
 }
 
 - (void)userContentController:(WKUserContentController *)ucc
