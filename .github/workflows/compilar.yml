@@ -9,6 +9,10 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - name: probar nucleo tuya35 (vectores TinyTuya + lampara falsa)
+        run: |
+          clang -Wall -Wextra -IPanel pruebas/prueba_tuya35.c Panel/tuya35.c -o prueba_tuya35
+          ./prueba_tuya35
       - name: instalar xcodegen
         run: brew install xcodegen
       - name: generar proyecto

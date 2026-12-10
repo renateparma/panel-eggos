@@ -2,6 +2,13 @@
 #import <WebKit/WebKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <Speech/Speech.h>
+#import "tuya35.h"
+#include <math.h>
+
+/* La luz NO pasa por el stick: el iPad le habla directo a la lámpara Tuya (3.5, TCP 6668).
+   Ficha de aparear: {"id":"…","key":"…","ip":"192.168.100.72"} (la llave son 16 caracteres). */
+static NSString * const RUTA_LUZ = @"/var/mobile/eggo/luz.json";
+static NSString * const LUZ_IP_INICIAL = @"192.168.100.72";
 
 /* La dirección del stick se guarda en NSUserDefaults y se re-descubre si cambia. */
 static NSString * const CLAVE_STICK = @"egos.stickBase";
@@ -128,6 +135,18 @@ static void pingStick(NSURLSession *ses, NSString *base, NSTimeInterval espera, 
     NSData *jd0 = [NSJSONSerialization dataWithJSONObject:@{@"ok": @NO, @"e": texto ?: @"error"} options:0 error:nil];
     NSString *j0 = jd0 ? [[NSString alloc] initWithData:jd0 encoding:NSUTF8StringEncoding] : @"{}";
     [self.webView evaluateJavaScript:[NSString stringWithFormat:@"if (window.Egos) window.Egos.regreso(%@);", j0] completionHandler:nil];
+}
+
+/* Respuesta que la página entiende como la de una orden: Egos.regreso({ok:true, resp:"<json en texto>"}).
+   Es el mismo envoltorio que la tele (el cuerpo va como texto en resp). Hilo principal. */
+- (void)respondeResp:(NSString *)resp {
+    NSDictionary *d = @{@"ok": @YES, @"resp": resp ?: @""};
+    NSData *jd = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
+    NSString *json = jd ? [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] : @"{}";
+    /* U+2028/2029 rompen un literal de JavaScript en iOS 12 */
+    json = [json stringByReplacingOccurrencesOfString:@" " withString:@"\\u2028"];
+    json = [json stringByReplacingOccurrencesOfString:@" " withString:@"\\u2029"];
+    [self.webView evaluateJavaScript:[NSString stringWithFormat:@"if (window.Egos) window.Egos.regreso(%@);", json] completionHandler:nil];
 }
 
 /* Arma la URL de la orden. Si ya viene bien codificada se usa tal cual (no se codifica dos veces);
@@ -327,6 +346,141 @@ static void pingStick(NSURLSession *ses, NSString *base, NSTimeInterval espera, 
     }] resume];
 }
 
+/* ---------- LUZ: Tuya 3.5 directo a la lámpara (sin pasar por el stick) ---------- */
+
+/* Una orden a la vez: la lámpara aguanta pocas conexiones simultáneas y las órdenes deben llegar en orden. */
+static dispatch_queue_t colaLuz(void) {
+    static dispatch_queue_t cola;
+    static dispatch_once_t una;
+    dispatch_once(&una, ^{ cola = dispatch_queue_create("cl.eggclaw.eggos.luz", DISPATCH_QUEUE_SERIAL); });
+    return cola;
+}
+
+static NSString *luzJson(NSDictionary *d) {
+    NSData *jd = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
+    NSString *s = jd ? [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] : nil;
+    return s ?: @"{\"ok\":false,\"e\":\"respuesta ilegible\"}";
+}
+
+/* Mismo cuerpo de error que daba el stick: {"ok":false,"e":"..."}. La página reconoce «aparear», «id/key»,
+   «ilegible» y «no contesto» para mostrar «sin aparear». */
+static NSString *luzFalla(NSString *texto) {
+    return luzJson(@{@"ok": @NO, @"e": texto ?: @"error"});
+}
+
+static NSString *luzTexto(id v) {
+    return [v isKindOfClass:[NSString class]]
+        ? [(NSString *)v stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] : @"";
+}
+
+/* Clave de dps: 1 a 3 dígitos ASCII. */
+static BOOL luzClaveValida(NSString *k) {
+    if (k.length < 1 || k.length > 3) return NO;
+    for (NSUInteger i = 0; i < k.length; i++) {
+        unichar c = [k characterAtIndex:i];
+        if (c < '0' || c > '9') return NO;
+    }
+    return YES;
+}
+
+/* Igual que luzTraduce de tveGG/Servidor.java: 1 -> 20 (prender), 2 -> 22 (brillo), 3 -> 23 (tono);
+   20 = true/false, 22 = entero 10..1000, 23 = entero 0..1000, el resto un valor simple.
+   nil si es inválido, con el motivo en *motivo. */
+static NSDictionary *luzTraduce(NSString *dps, NSString **motivo) {
+    NSData *dd = [dps dataUsingEncoding:NSUTF8StringEncoding];
+    id raiz = dd ? [NSJSONSerialization JSONObjectWithData:dd options:0 error:nil] : nil;
+    if (![raiz isKindOfClass:[NSDictionary class]]) { *motivo = @"dps no es un JSON valido"; return nil; }
+    NSMutableDictionary *sal = [[NSMutableDictionary alloc] init];
+    for (NSString *k in [(NSDictionary *)raiz allKeys]) {
+        if (!luzClaveValida(k)) { *motivo = [@"dps con clave invalida: " stringByAppendingString:k]; return nil; }
+        NSString *d = [k isEqualToString:@"1"] ? @"20" : [k isEqualToString:@"2"] ? @"22" : [k isEqualToString:@"3"] ? @"23" : k;
+        id v = [(NSDictionary *)raiz objectForKey:k];
+        if ([sal objectForKey:d] != nil) { *motivo = [@"dps repetido para " stringByAppendingString:d]; return nil; }
+        BOOL esNumero = [v isKindOfClass:[NSNumber class]];
+        BOOL esBool = esNumero && CFGetTypeID((__bridge CFTypeRef)v) == CFBooleanGetTypeID();
+        if ([d isEqualToString:@"20"]) {
+            if (!esBool) { *motivo = [NSString stringWithFormat:@"dps %@ debe ser true o false", k]; return nil; }
+            [sal setObject:v forKey:d];
+        } else if ([d isEqualToString:@"22"] || [d isEqualToString:@"23"]) {
+            if (!esNumero || esBool) { *motivo = [NSString stringWithFormat:@"dps %@ debe ser un numero", k]; return nil; }
+            double x = [v doubleValue];
+            double min = [d isEqualToString:@"22"] ? 10 : 0;
+            if (x < min || x > 1000 || x != floor(x)) {
+                *motivo = [NSString stringWithFormat:@"dps %@ fuera de rango (%d a 1000, entero)", k, (int)min];
+                return nil;
+            }
+            [sal setObject:@((long long)x) forKey:d];
+        } else {
+            if (!(esNumero || [v isKindOfClass:[NSString class]])) {
+                *motivo = [NSString stringWithFormat:@"dps %@ debe ser un valor simple", k];
+                return nil;
+            }
+            [sal setObject:v forKey:d];
+        }
+    }
+    if (sal.count == 0) { *motivo = @"dps vacio"; return nil; }
+    return sal;
+}
+
+/* Corre en la cola de fondo (puede tardar hasta ~7 s si la lámpara no contesta; tuya35 nunca se cuelga).
+   Devuelve el cuerpo JSON que va en resp. leer = solo consultar el estado. */
+- (NSString *)luzEjecuta:(NSString *)dps leer:(BOOL)leer {
+    NSData *dj = [NSData dataWithContentsOfFile:RUTA_LUZ];
+    if (dj.length == 0) return luzFalla(@"luz sin aparear (falta /var/mobile/eggo/luz.json)");
+    id f = [NSJSONSerialization JSONObjectWithData:dj options:0 error:nil];
+    if (![f isKindOfClass:[NSDictionary class]]) return luzFalla(@"luz sin aparear (luz.json ilegible)");
+    NSString *fid = luzTexto([f objectForKey:@"id"]);
+    NSString *fkey = luzTexto([f objectForKey:@"key"]);
+    NSString *fip = luzTexto([f objectForKey:@"ip"]);
+    NSString *fver = luzTexto([f objectForKey:@"ver"]);
+    if (fip.length == 0) fip = LUZ_IP_INICIAL;
+    if (fid.length == 0 || fkey.length == 0) return luzFalla(@"luz sin id/key");
+    if (fver.length > 0 && ![fver isEqualToString:@"3.5"]) return luzFalla(@"luz: ver debe ser 3.5");
+
+    char err[200];
+    err[0] = 0;
+    if (leer) {
+        char salida[1500], dpsTxt[1500];
+        salida[0] = 0;
+        dpsTxt[0] = 0;
+        int rc = tuya35_consulta([fip UTF8String], [fkey UTF8String], salida, sizeof salida, err, sizeof err);
+        if (rc != TUYA35_OK) return luzFalla([NSString stringWithFormat:@"la luz no contesto: %s", err]);
+        if (tuya35_extrae_dps(salida, dpsTxt, sizeof dpsTxt) <= 0) return luzFalla(@"la luz contesto sin dps");
+        NSData *dd = [NSData dataWithBytes:dpsTxt length:strlen(dpsTxt)];
+        id dpsObj = [NSJSONSerialization JSONObjectWithData:dd options:0 error:nil];
+        if (![dpsObj isKindOfClass:[NSDictionary class]]) return luzFalla(@"la luz contesto sin dps");
+        return luzJson(@{@"ok": @YES, @"dps": dpsObj});
+    }
+
+    NSString *motivo = nil;
+    NSDictionary *orden = luzTraduce(dps, &motivo);
+    if (!orden) return luzFalla(motivo ?: @"dps invalido");
+    NSData *od = [NSJSONSerialization dataWithJSONObject:orden options:0 error:nil];
+    NSString *ordenJson = od ? [[NSString alloc] initWithData:od encoding:NSUTF8StringEncoding] : nil;
+    if (ordenJson.length == 0) return luzFalla(@"dps invalido");
+    int rc = tuya35_manda([fip UTF8String], [fkey UTF8String], [ordenJson UTF8String], NULL, 0, err, sizeof err);
+    if (rc != TUYA35_OK) return luzFalla([NSString stringWithFormat:@"la luz no acepto la orden: %s", err]);
+    return luzJson(@{@"ok": @YES, @"luz": @YES, @"enviado": orden});
+}
+
+/* {tipo:"luz", dps:"{\"20\":true}"} manda la orden; {tipo:"luz", estado:true} lee el estado.
+   Contesta en el hilo principal con window.Egos.regreso({ok:true, resp:"<json>"}). */
+- (void)luzAccion:(NSDictionary *)pedido {
+    id dpsObj = [pedido objectForKey:@"dps"];
+    id estado = [pedido objectForKey:@"estado"];
+    NSString *dps = [dpsObj isKindOfClass:[NSString class]] ? (NSString *)dpsObj : nil;
+    BOOL leer = (dps == nil) && [estado isKindOfClass:[NSNumber class]] && [(NSNumber *)estado boolValue];
+    dispatch_async(colaLuz(), ^{
+        NSString *resp = (dps == nil && !leer) ? luzFalla(@"luz: el pedido no trae dps ni estado") : [self luzEjecuta:dps leer:leer];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if ([resp rangeOfString:@"\"ok\":false"].location != NSNotFound) {
+                [self avisa:[@"luz: " stringByAppendingString:(resp.length > 200 ? [resp substringToIndex:200] : resp)]];
+            }
+            [self respondeResp:resp];
+        });
+    });
+}
+
 /* ---------- OIDO: botón de hablar ---------- */
 
 - (void)arrancaEscucha {
@@ -463,6 +617,8 @@ static void pingStick(NSURLSession *ses, NSString *base, NSTimeInterval espera, 
     NSString *ruta = [d objectForKey:@"url"] ?: @"";
     if ([tipo isEqualToString:@"tv"] && ruta.length > 0) {
         [self tvAccion:ruta];
+    } else if ([tipo isEqualToString:@"luz"]) {
+        [self luzAccion:d];
     } else if ([tipo isEqualToString:@"voz"]) {
         [self arrancaEscucha];
     } else if ([tipo isEqualToString:@"vozParar"]) {
