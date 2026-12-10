@@ -60,6 +60,8 @@ static void pingStick(NSURLSession *ses, NSString *base, NSTimeInterval espera, 
 @property (nonatomic) BOOL cargaFallida;
 @property (nonatomic) NSInteger genEscucha;
 @property (nonatomic) BOOL tapPuesto;
+@property (nonatomic) BOOL primerAudioAvisado;
+@property (nonatomic) BOOL primerParcialAvisado;
 @property (strong, nonatomic) Arnes *arnes;
 @end
 
@@ -412,28 +414,33 @@ static void pingStick(NSURLSession *ses, NSString *base, NSTimeInterval espera, 
 /* ---------- OIDO: botón de hablar ---------- */
 
 - (void)arrancaEscucha {
-    if (self.escuchando) return;
+    [self avisa:@"voz: llegó el mensaje de la página"];
+    if (self.escuchando) {
+        [self avisa:@"voz: ya había una escucha en curso, se ignora"];
+        return;
+    }
 
+    __weak typeof(self) yo = self;
     [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus estado) {
-        if (estado != SFSpeechRecognizerAuthorizationStatusAuthorized) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [self avisa:@"voz: sistema no autorizó reconocimiento"];
-                [self avisaPaginaFinEscucha];
-            });
-            return;
-        }
-        [[AVAudioSession sharedInstance] requestRecordPermission:^(BOOL okMic) {
-            if (!okMic) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [self avisa:@"voz: no autorizaron el micrófono"];
-                    [self avisaPaginaFinEscucha];
-                });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [yo avisa:[NSString stringWithFormat:@"voz: autorización reconocimiento estado=%ld (3=ok)", (long)estado]];
+            if (estado != SFSpeechRecognizerAuthorizationStatusAuthorized) {
+                [yo avisa:@"voz: sistema no autorizó reconocimiento"];
+                [yo avisaPaginaFinEscucha];
                 return;
             }
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [self escuchaDeVerdad];
-            });
-        }];
+            [[AVAudioSession sharedInstance] requestRecordPermission:^(BOOL okMic) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [yo avisa:[NSString stringWithFormat:@"voz: permiso micrófono=%d", okMic ? 1 : 0]];
+                    if (!okMic) {
+                        [yo avisa:@"voz: no autorizaron el micrófono"];
+                        [yo avisaPaginaFinEscucha];
+                        return;
+                    }
+                    [yo escuchaDeVerdad];
+                });
+            }];
+        });
     }];
 }
 
@@ -442,38 +449,97 @@ static void pingStick(NSURLSession *ses, NSString *base, NSTimeInterval espera, 
     self.escuchando = YES;
     self.genEscucha += 1;
     NSInteger gen = self.genEscucha;
+    self.primerAudioAvisado = NO;
+    self.primerParcialAvisado = NO;
+    __weak typeof(self) yo = self;
 
-    NSLocale *loc = [[NSLocale alloc] initWithLocaleIdentifier:@"es_CL"];
-    self.voz = [[SFSpeechRecognizer alloc] initWithLocale:loc];
-    if (!self.voz || !self.voz.available) {
-        NSLocale *loc2 = [[NSLocale alloc] initWithLocaleIdentifier:@"es_MX"];
-        self.voz = [[SFSpeechRecognizer alloc] initWithLocale:loc2];
+    /* 1. reconocedor: el primer locale que exista Y esté disponible */
+    NSArray *locales = @[@"es_CL", @"es_MX", @"es_ES", @"es_US"];
+    NSMutableString *probados = [NSMutableString string];
+    SFSpeechRecognizer *elegido = nil;
+    NSString *idElegido = nil;
+    for (NSString *ident in locales) {
+        NSLocale *loc = [[NSLocale alloc] initWithLocaleIdentifier:ident];
+        SFSpeechRecognizer *r = [[SFSpeechRecognizer alloc] initWithLocale:loc];
+        BOOL disp = (r != nil && r.available);
+        [probados appendFormat:@" %@=%@", ident, (r ? (disp ? @"ok" : @"nodisp") : @"nil")];
+        if (disp) {
+            elegido = r;
+            idElegido = ident;
+            break;
+        }
     }
-    if (!self.voz) {
-        [self avisa:@"voz: reconocimiento no disponible"];
+    if (!elegido) {
+        [self avisa:[NSString stringWithFormat:@"voz: ningún reconocedor disponible:%@", probados]];
+        self.voz = nil;
         [self cierraEscucha:YES];
         return;
     }
-    self.motor = [[AVAudioEngine alloc] init];
-    AVAudioSession *ses = [AVAudioSession sharedInstance];
-    NSError *eAudio = nil;
-    [ses setCategory:AVAudioSessionCategoryPlayAndRecord mode:AVAudioSessionModeMeasurement options:AVAudioSessionCategoryOptionDefaultToSpeaker error:&eAudio];
-    [ses setActive:YES error:nil];
+    self.voz = elegido;
+    [self avisa:[NSString stringWithFormat:@"voz: locale %@ available=1 (probados:%@)", idElegido, probados]];
 
+    /* 2. sesión de audio: la página también habla (síntesis), por eso modo Default y no se desactiva al cerrar */
+    AVAudioSession *ses = [AVAudioSession sharedInstance];
+    NSError *eCat = nil;
+    BOOL okCat = [ses setCategory:AVAudioSessionCategoryPlayAndRecord
+                             mode:AVAudioSessionModeDefault
+                          options:(AVAudioSessionCategoryOptionDefaultToSpeaker | AVAudioSessionCategoryOptionAllowBluetooth)
+                            error:&eCat];
+    if (!okCat) {
+        [self avisa:[NSString stringWithFormat:@"voz: error setCategory dominio=%@ código=%ld %@",
+                     eCat.domain ?: @"?", (long)eCat.code, eCat.localizedDescription ?: @"?"]];
+    }
+    NSError *eAct = nil;
+    BOOL okAct = [ses setActive:YES
+                    withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                          error:&eAct];
+    if (!okAct) {
+        [self avisa:[NSString stringWithFormat:@"voz: error setActive dominio=%@ código=%ld %@",
+                     eAct.domain ?: @"?", (long)eAct.code, eAct.localizedDescription ?: @"?"]];
+    }
+
+    /* 3. motor y formato de entrada (ya con la sesión configurada) */
+    self.motor = [[AVAudioEngine alloc] init];
     AVAudioInputNode *entrada = self.motor.inputNode;
     AVAudioFormat *formato = [entrada outputFormatForBus:0];
-    self.peticion = [[SFSpeechAudioBufferRecognitionRequest alloc] init];
-    self.peticion.shouldReportPartialResults = YES;
+    double tasa = formato ? formato.sampleRate : 0;
+    unsigned canales = formato ? (unsigned)formato.channelCount : 0;
+    [self avisa:[NSString stringWithFormat:@"voz: formato entrada sampleRate=%.0f canales=%u", tasa, canales]];
+    if (!formato || tasa <= 0 || canales == 0) {
+        [self avisa:@"voz: formato de entrada inválido, cierro sin instalar el tap"];
+        [self cierraEscucha:YES];
+        return;
+    }
 
-    __weak typeof(self) yo = self;
-    self.tarea = [self.voz recognitionTaskWithRequest:self.peticion
+    /* 4. petición y tarea de reconocimiento */
+    SFSpeechAudioBufferRecognitionRequest *peticion = [[SFSpeechAudioBufferRecognitionRequest alloc] init];
+    peticion.shouldReportPartialResults = YES;
+    self.peticion = peticion;
+
+    self.tarea = [self.voz recognitionTaskWithRequest:peticion
         resultHandler:^(SFSpeechRecognitionResult *resultado, NSError *err) {
+            if (err) {
+                NSString *msgErr = [NSString stringWithFormat:@"voz: error reconocimiento dominio=%@ código=%ld %@",
+                                    err.domain ?: @"?", (long)err.code, err.localizedDescription ?: @"?"];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [yo avisa:msgErr];
+                });
+            }
             if (!err && resultado && resultado.bestTranscription) {
                 NSString *txt = resultado.bestTranscription.formattedString ?: @"";
+                NSUInteger largo = txt.length;
+                BOOL primero = NO;
+                if (gen == yo.genEscucha && !yo.primerParcialAvisado) {
+                    yo.primerParcialAvisado = YES;
+                    primero = YES;
+                }
                 txt = [txt stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];
                 txt = [txt stringByReplacingOccurrencesOfString:@"\"" withString:@"\\'"];
                 txt = [txt stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
                 dispatch_async(dispatch_get_main_queue(), ^{
+                    if (primero) {
+                        [yo avisa:[NSString stringWithFormat:@"voz: primer parcial (%lu caracteres)", (unsigned long)largo]];
+                    }
                     [yo.webView evaluateJavaScript:
                       [NSString stringWithFormat:@"if (window.Egos) window.Egos.parcial(\"%@\");", txt]
                      completionHandler:nil];
@@ -486,16 +552,50 @@ static void pingStick(NSURLSession *ses, NSString *base, NSTimeInterval espera, 
                 });
             }
         }];
-    [entrada installTapOnBus:0 bufferSize:4096 format:formato block:^(AVAudioPCMBuffer *buf, AVAudioTime *cuando) {
-        [yo.peticion appendAudioPCMBuffer:buf];
-    }];
-    self.tapPuesto = YES;
-    [self.motor prepare];
-    NSError *eMotor = nil;
-    if (![self.motor startAndReturnError:&eMotor]) {
-        [self avisa:[@"voz: no arrancó el micrófono: " stringByAppendingString:(eMotor.localizedDescription ?: @"?")]];
-        [self cierraEscucha:YES];
+
+    /* 5. tap: quitar cualquier previo, instalar protegido contra excepciones */
+    @try {
+        [entrada removeTapOnBus:0];
+    } @catch (NSException *e) {
+        /* no había tap previo: normal */
     }
+    self.tapPuesto = NO;
+    @try {
+        [entrada installTapOnBus:0 bufferSize:4096 format:formato block:^(AVAudioPCMBuffer *buf, AVAudioTime *cuando) {
+            [peticion appendAudioPCMBuffer:buf];
+            if (gen == yo.genEscucha && !yo.primerAudioAvisado) {
+                yo.primerAudioAvisado = YES;
+                unsigned frames = (unsigned)buf.frameLength;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [yo avisa:[NSString stringWithFormat:@"voz: primer buffer de audio recibido (%u frames)", frames]];
+                });
+            }
+        }];
+        self.tapPuesto = YES;
+    } @catch (NSException *e) {
+        [self avisa:[NSString stringWithFormat:@"voz: excepción %@ %@", e.name, e.reason]];
+        [self cierraEscucha:YES];
+        return;
+    }
+
+    /* 6. arrancar el motor */
+    NSError *eMotor = nil;
+    BOOL arranco = NO;
+    @try {
+        [self.motor prepare];
+        arranco = [self.motor startAndReturnError:&eMotor];
+    } @catch (NSException *e) {
+        [self avisa:[NSString stringWithFormat:@"voz: excepción %@ %@", e.name, e.reason]];
+        [self cierraEscucha:YES];
+        return;
+    }
+    if (!arranco) {
+        [self avisa:[NSString stringWithFormat:@"voz: no arrancó el micrófono dominio=%@ código=%ld %@",
+                     eMotor.domain ?: @"?", (long)eMotor.code, eMotor.localizedDescription ?: @"?"]];
+        [self cierraEscucha:YES];
+        return;
+    }
+    [self avisa:@"voz: motor arrancó"];
 }
 
 /* Deja el estado limpio (motor detenido, tap removido, escuchando = NO) y avisa a la página
@@ -505,7 +605,11 @@ static void pingStick(NSURLSession *ses, NSString *base, NSTimeInterval espera, 
     self.escuchando = NO;
     [self.motor stop];
     if (self.tapPuesto) {
-        [self.motor.inputNode removeTapOnBus:0];
+        @try {
+            [self.motor.inputNode removeTapOnBus:0];
+        } @catch (NSException *e) {
+            /* sin tap que quitar: no pasa nada */
+        }
         self.tapPuesto = NO;
     }
     if (self.peticion) {
