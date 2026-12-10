@@ -1,4 +1,5 @@
 #import "AppDelegate.h"
+#import "Arnes.h"
 #import <WebKit/WebKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <Speech/Speech.h>
@@ -59,6 +60,7 @@ static void pingStick(NSURLSession *ses, NSString *base, NSTimeInterval espera, 
 @property (nonatomic) BOOL cargaFallida;
 @property (nonatomic) NSInteger genEscucha;
 @property (nonatomic) BOOL tapPuesto;
+@property (strong, nonatomic) Arnes *arnes;
 @end
 
 @implementation AppDelegate
@@ -85,7 +87,20 @@ static void pingStick(NSURLSession *ses, NSString *base, NSTimeInterval espera, 
     WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
     WKUserContentController *ucc = [[WKUserContentController alloc] init];
     [ucc addScriptMessageHandler:self name:@"Egos"];
+    /* marca de presencia: la página sabe que el arnés de agente vive en la app y no corre el suyo */
+    WKUserScript *marcaArnes = [[WKUserScript alloc] initWithSource:@"window.__arnesNativo = true;"
+                                                      injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                   forMainFrameOnly:YES];
+    [ucc addUserScript:marcaArnes];
     cfg.userContentController = ucc;
+
+    __weak typeof(self) yo = self;
+    self.arnes = [[Arnes alloc] initWithAviso:^(NSString *tipo, NSString *texto) {
+        [yo avisaArnes:tipo texto:texto];
+    } tele:^(NSString *ruta, ArnesTeleFin fin) {
+        [yo pideAlStick:ruta fin:fin];
+    }];
+    [self.arnes bajaInstrucciones];
 
     self.webView = [[WKWebView alloc] initWithFrame:self.window.bounds configuration:cfg];
     self.webView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -327,6 +342,73 @@ static void pingStick(NSURLSession *ses, NSString *base, NSTimeInterval espera, 
     }] resume];
 }
 
+/* GET a una ruta del stick para el arnés. Entrega (texto, error) en el hilo principal, una sola vez.
+   Usa la misma dirección guardada y el mismo redescubrimiento que las órdenes de la página. */
+- (void)pideAlStick:(NSString *)ruta fin:(ArnesTeleFin)fin {
+    if (![ruta hasPrefix:@"/"] || [self urlParaRuta:ruta base:[self stickBase]] == nil) {
+        fin(nil, @"orden con dirección inválida");
+        return;
+    }
+    [self conStick:^(NSString *base) {
+        if (!base) { fin(nil, @"no encuentro la tele"); return; }
+        [self pideAlStick:ruta base:base puedeReintentar:YES fin:fin];
+    }];
+}
+
+- (void)pideAlStick:(NSString *)ruta base:(NSString *)base puedeReintentar:(BOOL)puedeReintentar fin:(ArnesTeleFin)fin {
+    NSURL *url = [self urlParaRuta:ruta base:base];
+    if (!url) { fin(nil, @"orden con dirección inválida"); return; }
+    NSMutableURLRequest *req = [[NSMutableURLRequest alloc]
+        initWithURL:url
+        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:20.0];
+    req.HTTPMethod = @"GET";
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req
+        completionHandler:^(NSData *dato, NSURLResponse *resp, NSError *err) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (err) {
+                    if (puedeReintentar && [self esFalloDeConexion:err]) {
+                        /* la dirección pudo haber cambiado: comprobar/buscar y reintentar UNA vez */
+                        self.stickVerificado = NO;
+                        [self conStick:^(NSString *nueva) {
+                            if (!nueva) { fin(nil, @"no encuentro la tele"); return; }
+                            if (![nueva isEqualToString:base] || [self noLlegoAlStick:err]) {
+                                [self pideAlStick:ruta base:nueva puedeReintentar:NO fin:fin];
+                            } else {
+                                fin(nil, err.localizedDescription);
+                            }
+                        }];
+                        return;
+                    }
+                    fin(nil, err.localizedDescription);
+                    return;
+                }
+                NSString *cuerpo = dato ? [[NSString alloc] initWithData:dato encoding:NSUTF8StringEncoding] : nil;
+                NSInteger codigo = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 200;
+                if (codigo >= 400) {
+                    NSString *resto = cuerpo.length > 200 ? [cuerpo substringToIndex:200] : (cuerpo ?: @"");
+                    fin(nil, [NSString stringWithFormat:@"la tele respondió con error %ld %@", (long)codigo, resto]);
+                    return;
+                }
+                fin(cuerpo ?: @"", nil);
+            });
+    }] resume];
+}
+
+/* ---------- ARNÉS: avisos a la página ---------- */
+
+/* window.Egos.arnes({tipo, texto}); el texto va escapado por NSJSONSerialization. Hilo principal. */
+- (void)avisaArnes:(NSString *)tipo texto:(NSString *)texto {
+    NSMutableDictionary *d = [NSMutableDictionary dictionaryWithObject:(tipo ?: @"") forKey:@"tipo"];
+    if (texto) { d[@"texto"] = texto; }
+    NSData *jd = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
+    NSString *j = jd ? [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] : @"{}";
+    /* en el JavaScript de iOS 12 los separadores U+2028/U+2029 rompen un literal: se escapan */
+    j = [j stringByReplacingOccurrencesOfString:@" " withString:@"\\u2028"];
+    j = [j stringByReplacingOccurrencesOfString:@" " withString:@"\\u2029"];
+    [self.webView evaluateJavaScript:[NSString stringWithFormat:@"if (window.Egos && window.Egos.arnes) window.Egos.arnes(%@);", j]
+                   completionHandler:nil];
+}
+
 /* ---------- OIDO: botón de hablar ---------- */
 
 - (void)arrancaEscucha {
@@ -463,6 +545,11 @@ static void pingStick(NSURLSession *ses, NSString *base, NSTimeInterval espera, 
     NSString *ruta = [d objectForKey:@"url"] ?: @"";
     if ([tipo isEqualToString:@"tv"] && ruta.length > 0) {
         [self tvAccion:ruta];
+    } else if ([tipo isEqualToString:@"pedir"]) {
+        id t = [d objectForKey:@"texto"];
+        if ([t isKindOfClass:[NSString class]] && [(NSString *)t length] > 0) {
+            [self.arnes pedir:(NSString *)t];
+        }
     } else if ([tipo isEqualToString:@"voz"]) {
         [self arrancaEscucha];
     } else if ([tipo isEqualToString:@"vozParar"]) {
