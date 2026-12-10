@@ -10,6 +10,7 @@ static NSString * const ARNES_USER_AGENT = @"Mozilla/5.0 (iPad; CPU OS 12_5_8 li
 static NSString * const ARNES_CARPETA = @"/var/mobile/eggo";   /* si no se puede escribir ahí, Documents de la app */
 static NSString * const ARNES_ARCHIVO_AJUSTES = @"arnes.json";
 static NSString * const ARNES_ARCHIVO_MEMORIA = @"memoria.json";
+static NSString * const ARNES_ARCHIVO_HISTORIAL = @"historial.json";   /* conversación guardada, misma carpeta que la memoria */
 static NSString * const ARNES_ARCHIVO_CACHE = @"arnes-instrucciones.txt";
 static NSString * const ARNES_CINEMETA = @"https://v3-cinemeta.strem.io/catalog";
 
@@ -17,7 +18,9 @@ static const int ARNES_VUELTAS_MAX = 12;                    /* pedidos al modelo
 static const NSTimeInterval ARNES_ESPERA_PEDIDO = 45.0;     /* por pedido al modelo */
 static const NSTimeInterval ARNES_ESPERA_HERRAMIENTA = 20.0;/* por herramienta */
 static const NSUInteger ARNES_TOPE_CUERPO = 1000000;        /* el servidor corta en 1 MB */
-static const NSUInteger ARNES_HISTORIAL_MAX = 16;           /* 8 intercambios usuario/asistente */
+static const NSUInteger ARNES_HISTORIAL_MAX = 16;           /* 8 intercambios usuario/asistente que se le mandan al modelo */
+static const NSUInteger ARNES_HISTORIAL_DISCO_MAX = 40;     /* mensajes que se guardan en disco (20 intercambios) */
+static const NSTimeInterval ARNES_HISTORIAL_VIEJO = 3.0 * 3600.0;   /* más de 3 horas = conversación vieja */
 static const NSUInteger ARNES_PANTALLA_MAX = 6000;          /* texto de /pantalla que se le pasa al modelo */
 static const NSUInteger ARNES_RESULTADO_MAX = 3000;         /* cualquier otro resultado de herramienta */
 static const NSUInteger ARNES_MEMORIA_MAX = 8000;
@@ -34,7 +37,8 @@ static NSString * const ARNES_HERRAMIENTAS_JSON = @"[\n"
     @"{\"type\":\"function\",\"function\":{\"name\":\"tele_buscar_youtube\",\"description\":\"Busca un texto en YouTube en la tele (musica, videos, tutoriales). NO sirve para series ni peliculas.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"texto\":{\"type\":\"string\"}},\"required\":[\"texto\"]}}},\n"
     @"{\"type\":\"function\",\"function\":{\"name\":\"esperar\",\"description\":\"Espera unos segundos (por ejemplo a que cargue un video) antes de volver a mirar la tele.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"segundos\":{\"type\":\"integer\",\"description\":\"Entre 1 y 10\"}},\"required\":[\"segundos\"]}}},\n"
     @"{\"type\":\"function\",\"function\":{\"name\":\"recordar\",\"description\":\"Guarda algo en la memoria de la casa. Para agrupar usa clave con barra, por ejemplo clave series/Game of Thrones y valor T4 C4. Un valor vacio borra la clave.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"clave\":{\"type\":\"string\"},\"valor\":{\"type\":\"string\"}},\"required\":[\"clave\",\"valor\"]}}},\n"
-    @"{\"type\":\"function\",\"function\":{\"name\":\"memoria\",\"description\":\"Devuelve todo lo que la casa tiene guardado en la memoria (por ejemplo en que capitulo va cada serie).\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}\n"
+    @"{\"type\":\"function\",\"function\":{\"name\":\"memoria\",\"description\":\"Devuelve todo lo que la casa tiene guardado en la memoria (por ejemplo en que capitulo va cada serie).\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}},\n"
+    @"{\"type\":\"function\",\"function\":{\"name\":\"olvidar_conversacion\",\"description\":\"Borra la conversacion guardada (lo que se hablo antes) cuando la persona lo pide. No toca la memoria de la casa.\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}\n"
     @"]";
 /* <<< HERRAMIENTAS */
 
@@ -149,7 +153,7 @@ static BOOL esImdb(NSString *s) {
         c.timeoutIntervalForRequest = ARNES_ESPERA_PEDIDO;
         c.timeoutIntervalForResource = ARNES_ESPERA_PEDIDO + 5.0;
         _sesion = [NSURLSession sessionWithConfiguration:c];
-        _historial = [[NSMutableArray alloc] init];
+        _historial = [self cargaHistorial];
         _indicesVer = [[NSMutableArray alloc] init];
 
         NSData *jd = [ARNES_HERRAMIENTAS_JSON dataUsingEncoding:NSUTF8StringEncoding];
@@ -290,7 +294,10 @@ static BOOL esImdb(NSString *s) {
 
     NSMutableArray *msgs = [[NSMutableArray alloc] init];
     [msgs addObject:@{@"role": @"system", @"content": [self textoSistema]}];
-    [msgs addObjectsFromArray:self.historial];
+    NSArray *previos = [self historialParaModelo];
+    [msgs addObjectsFromArray:previos];
+    NSString *nota = (previos.count > 0) ? [self notaDeAntiguedad] : nil;
+    if (nota) { [msgs addObject:@{@"role": @"system", @"content": nota}]; }   /* solo se envía, no se guarda */
     [msgs addObject:@{@"role": @"user", @"content": t}];
     self.indicesVer = [[NSMutableArray alloc] init];
     [self vuelta:0 mensajes:msgs usuario:t gen:gen];
@@ -433,9 +440,7 @@ static BOOL esImdb(NSString *s) {
         return;
     }
     texto = recorta(texto, 1500);
-    [self.historial addObject:@{@"role": @"user", @"content": usuario}];
-    [self.historial addObject:@{@"role": @"assistant", @"content": texto}];
-    while (self.historial.count > ARNES_HISTORIAL_MAX) { [self.historial removeObjectAtIndex:0]; }
+    [self guardaIntercambioUsuario:usuario asistente:texto];
     [self cancela];
     [self avisaTipo:@"dice" texto:texto];
 }
@@ -504,6 +509,7 @@ static BOOL esImdb(NSString *s) {
     if ([nombre isEqualToString:@"esperar"]) return @"espero un momento";
     if ([nombre isEqualToString:@"recordar"]) return @"anoto eso";
     if ([nombre isEqualToString:@"memoria"]) return @"repaso lo que recuerdo";
+    if ([nombre isEqualToString:@"olvidar_conversacion"]) return @"borro la conversación";
     return @"un momento";
 }
 
@@ -614,6 +620,9 @@ static BOOL esImdb(NSString *s) {
     } else if ([nombre isEqualToString:@"memoria"]) {
         fin(textoJSON([self leeMemoria]));
 
+    } else if ([nombre isEqualToString:@"olvidar_conversacion"]) {
+        fin([self olvidaConversacion]);
+
     } else {
         fin(errorJSON([NSString stringWithFormat:@"herramienta desconocida: %@", recorta(nombre, 40)]));
     }
@@ -655,6 +664,98 @@ static BOOL esImdb(NSString *s) {
         }
         dispatch_async(dispatch_get_main_queue(), ^{ fin(res); });
     }] resume];
+}
+
+/* ---------- Historial en disco ---------- */
+
+/* Lee historial.json. Archivo ausente, vacío o corrupto = empieza vacío. Solo entran diccionarios con
+   role user/assistant y content de texto; ts (segundos epoch) si falta o no sirve se toma como "ahora". */
+- (NSMutableArray *)cargaHistorial {
+    NSMutableArray *lista = [[NSMutableArray alloc] init];
+    NSString *t = [self leeArchivo:ARNES_ARCHIVO_HISTORIAL];
+    NSData *d = [t dataUsingEncoding:NSUTF8StringEncoding];
+    id j = (d.length > 0) ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    if (![j isKindOfClass:[NSArray class]]) return lista;
+    NSTimeInterval ahora = [[NSDate date] timeIntervalSince1970];
+    for (id item in (NSArray *)j) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *m = item;
+        id rol = m[@"role"];
+        id cont = m[@"content"];
+        if (![rol isKindOfClass:[NSString class]] || ![cont isKindOfClass:[NSString class]]) continue;
+        if (![rol isEqualToString:@"user"] && ![rol isEqualToString:@"assistant"]) continue;
+        if (((NSString *)cont).length == 0) continue;
+        NSTimeInterval ts = ahora;
+        id tsObj = m[@"ts"];
+        if ([tsObj isKindOfClass:[NSNumber class]]) {
+            NSTimeInterval v = [(NSNumber *)tsObj doubleValue];
+            if (v > 0 && v <= ahora + 86400.0) ts = v;
+        }
+        [lista addObject:@{@"role": rol, @"content": cont, @"ts": @((long long)ts)}];
+    }
+    while (lista.count > ARNES_HISTORIAL_DISCO_MAX) { [lista removeObjectAtIndex:0]; }
+    return lista;
+}
+
+- (void)guardaHistorial {
+    if (![NSJSONSerialization isValidJSONObject:self.historial]) return;
+    NSData *d = [NSJSONSerialization dataWithJSONObject:self.historial options:0 error:nil];
+    NSString *texto = d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : nil;
+    if (texto.length == 0) return;
+    [self guardaArchivo:ARNES_ARCHIVO_HISTORIAL texto:texto];   /* atómico (atomically:YES) */
+}
+
+/* Agrega un intercambio completo (con su hora), recorta lo que pasa de 40 mensajes y guarda. */
+- (void)guardaIntercambioUsuario:(NSString *)usuario asistente:(NSString *)asistente {
+    NSNumber *ts = @((long long)[[NSDate date] timeIntervalSince1970]);
+    [self.historial addObject:@{@"role": @"user", @"content": usuario, @"ts": ts}];
+    [self.historial addObject:@{@"role": @"assistant", @"content": asistente, @"ts": ts}];
+    while (self.historial.count > ARNES_HISTORIAL_DISCO_MAX) { [self.historial removeObjectAtIndex:0]; }
+    [self guardaHistorial];
+}
+
+/* Lo que se le manda al modelo: los últimos ARNES_HISTORIAL_MAX, solo role y content (sin ts), empezando por el usuario. */
+- (NSArray *)historialParaModelo {
+    NSUInteger n = self.historial.count;
+    NSUInteger desde = (n > ARNES_HISTORIAL_MAX) ? n - ARNES_HISTORIAL_MAX : 0;
+    while (desde < n) {
+        NSDictionary *m = self.historial[desde];
+        if (![m[@"role"] isEqualToString:@"assistant"]) break;
+        desde++;
+    }
+    NSMutableArray *r = [[NSMutableArray alloc] init];
+    for (NSUInteger i = desde; i < n; i++) {
+        NSDictionary *m = self.historial[i];
+        [r addObject:@{@"role": m[@"role"], @"content": m[@"content"]}];
+    }
+    return r;
+}
+
+/* Si lo guardado es de hace más de 3 horas, un aviso corto para que el modelo no lo trate como actual. nil si es reciente. */
+- (NSString *)notaDeAntiguedad {
+    NSDictionary *ultimo = self.historial.lastObject;
+    if (![ultimo isKindOfClass:[NSDictionary class]]) return nil;
+    NSTimeInterval dt = [[NSDate date] timeIntervalSince1970] - [ultimo[@"ts"] doubleValue];
+    if (dt <= ARNES_HISTORIAL_VIEJO) return nil;
+    long horas = (long)(dt / 3600.0);
+    NSString *cuando;
+    if (horas < 24) {
+        cuando = [NSString stringWithFormat:@"hace %ld horas", horas];
+    } else if (horas < 48) {
+        cuando = @"ayer";
+    } else {
+        cuando = [NSString stringWithFormat:@"hace %ld días", horas / 24];
+    }
+    return [NSString stringWithFormat:@"Lo anterior es de una conversación de %@. Úsalo solo como contexto; no lo retomes si la persona no lo menciona.", cuando];
+}
+
+/* Herramienta olvidar_conversacion: vacía el historial (RAM y disco). No toca memoria.json. */
+- (NSString *)olvidaConversacion {
+    [self.historial removeAllObjects];
+    if (![self guardaArchivo:ARNES_ARCHIVO_HISTORIAL texto:@"[]"]) {
+        return errorJSON(@"no pude borrar la conversación guardada en el aparato");
+    }
+    return @"{\"ok\":true}";
 }
 
 /* ---------- Memoria ---------- */
